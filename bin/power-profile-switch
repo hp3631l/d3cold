@@ -79,20 +79,23 @@ _apply_profile() {
     fi
 
     # Vendor-specific fallbacks (only invoked if hardware node physically exists)
-    # Lenovo Legion/LOQ
-    local legion_node="/sys/devices/platform/legion/platform-profile/platform-profile-0/profile"
-    if [ -f "$legion_node" ]; then
-        local leg_target="$profile"
-        if [ "$profile" = "power-saver" ]; then leg_target="low-power"; fi
-        echo "$leg_target" | sudo -n tee "$legion_node" >/dev/null 2>&1 || true
-    fi
-    
-    # ASUS ROG / TUF throttle_thermal_policy (0=normal, 1=boost, 2=silent)
-    local asus_node="/sys/devices/platform/asus-nb-wmi/throttle_thermal_policy"
-    if [ -f "$asus_node" ]; then
-        local asus_val=0
-        if [ "$profile" = "performance" ]; then asus_val=1; elif [ "$profile" = "power-saver" ]; then asus_val=2; fi
-        echo "$asus_val" | sudo -n tee "$asus_node" >/dev/null 2>&1 || true
+    # Skip redundant sudo -n attempts when root-level d3cold-power-tune manages hardware.
+    if [ "${EUID}" -eq 0 ] || [ ! -x /usr/local/sbin/d3cold-power-tune ]; then
+        # Lenovo Legion/LOQ
+        local legion_node="/sys/devices/platform/legion/platform-profile/platform-profile-0/profile"
+        if [ -f "$legion_node" ]; then
+            local leg_target="$profile"
+            if [ "$profile" = "power-saver" ]; then leg_target="low-power"; fi
+            echo "$leg_target" | sudo -n tee "$legion_node" >/dev/null 2>&1 || true
+        fi
+        
+        # ASUS ROG / TUF throttle_thermal_policy (0=normal, 1=boost, 2=silent)
+        local asus_node="/sys/devices/platform/asus-nb-wmi/throttle_thermal_policy"
+        if [ -f "$asus_node" ]; then
+            local asus_val=0
+            if [ "$profile" = "performance" ]; then asus_val=1; elif [ "$profile" = "power-saver" ]; then asus_val=2; fi
+            echo "$asus_val" | sudo -n tee "$asus_node" >/dev/null 2>&1 || true
+        fi
     fi
 }
 
@@ -100,6 +103,9 @@ _apply_profile() {
 WIFI_IFACE=$(iw dev 2>/dev/null | awk '$1=="Interface"{print $2; exit}')
 _set_wifi_powersave() {
     local state="$1"
+    if [ "${EUID}" -ne 0 ] && [ -x /usr/local/sbin/d3cold-power-tune ]; then
+        return 0
+    fi
     if [ -n "$WIFI_IFACE" ]; then
         iw dev "$WIFI_IFACE" set power_save "$state" 2>/dev/null || true
     fi
@@ -108,10 +114,32 @@ _set_wifi_powersave() {
 # 4. Intel iGPU max frequency tuning (Only if Intel iGPU is present)
 _tune_igpu() {
     local freq="$1"
+    if [ "${EUID}" -ne 0 ] && [ -x /usr/local/sbin/d3cold-power-tune ]; then
+        return 0
+    fi
     for node in /sys/bus/pci/devices/*/drm/card*/gt_max_freq_mhz; do
         [ -f "$node" ] || continue
         echo "$freq" | sudo -n tee "$node" >/dev/null 2>&1 || true
     done
+}
+
+# 5. Optional: Superwhisper keepMicrophoneReady (false on battery lets snd_hda_intel sleep)
+_set_superwhisper_mic_ready() {
+    local desired="$1" current
+    command -v superwhisper >/dev/null 2>&1 || return 0
+    systemctl --user is-active --quiet superwhisper.service 2>/dev/null || return 0
+    current=$(superwhisper audio show 2>/dev/null | python3 -c "
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    v = d.get('keepMicrophoneReady', {}).get('enabled')
+    print('true' if v is True else ('false' if v is False else ''))
+except Exception:
+    print('')
+" 2>/dev/null || true)
+    if [ -n "$current" ] && [ "$current" != "$desired" ]; then
+        superwhisper audio set keepMicrophoneReady "$desired" >/dev/null 2>&1 || true
+    fi
 }
 
 if [ "$MODE" = "game" ] || [ "$MODE" = "full" ] || [ "$MODE" = "custom" ]; then
@@ -119,23 +147,35 @@ if [ "$MODE" = "game" ] || [ "$MODE" = "full" ] || [ "$MODE" = "custom" ]; then
     _apply_profile "performance"
     _set_wifi_powersave "off"
     _tune_igpu "1450"
+    _set_superwhisper_mic_ready "true"
     
     # Optional Lenovo full speed fan if hardware node exists
     if [ -f "/sys/devices/platform/legion/fan_fullspeed" ]; then
         echo "1" | sudo -n tee "/sys/devices/platform/legion/fan_fullspeed" >/dev/null 2>&1 || true
     fi
+    if [ -f "/sys/devices/system/cpu/intel_pstate/no_turbo" ]; then
+        echo "0" | sudo -n tee "/sys/devices/system/cpu/intel_pstate/no_turbo" >/dev/null 2>&1 || true
+        echo "100" | sudo -n tee "/sys/devices/system/cpu/intel_pstate/max_perf_pct" >/dev/null 2>&1 || true
+    fi
     echo "✅ Gaming mode active: Performance profile applied."
     exit 0
 fi
 
-if [ "$AC_ONLINE" = "1" ] || [ "$MODE" = "ac" ] || [ "$MODE" = "balance" ]; then
+if [ "$MODE" = "ac" ] || [ "$MODE" = "balance" ] || { [ "$MODE" = "auto" ] && [ "$AC_ONLINE" = "1" ]; }; then
     echo "⚡ AC Power detected -> Restoring DEFAULT / NORMAL BALANCED STATE"
     _apply_profile "balanced"
     _set_wifi_powersave "off"
     _tune_igpu "1450"
+    _set_superwhisper_mic_ready "true"
     
-    if [ -f "/sys/devices/platform/legion/fan_fullspeed" ]; then
-        echo "0" | sudo -n tee "/sys/devices/platform/legion/fan_fullspeed" >/dev/null 2>&1 || true
+    if [ "${EUID}" -eq 0 ] || [ ! -x /usr/local/sbin/d3cold-power-tune ]; then
+        if [ -f "/sys/devices/platform/legion/fan_fullspeed" ]; then
+            echo "0" | sudo -n tee "/sys/devices/platform/legion/fan_fullspeed" >/dev/null 2>&1 || true
+        fi
+        if [ -f "/sys/devices/system/cpu/intel_pstate/no_turbo" ]; then
+            echo "0" | sudo -n tee "/sys/devices/system/cpu/intel_pstate/no_turbo" >/dev/null 2>&1 || true
+            echo "100" | sudo -n tee "/sys/devices/system/cpu/intel_pstate/max_perf_pct" >/dev/null 2>&1 || true
+        fi
     fi
     echo "✅ System restored to normal balanced AC state."
 
@@ -143,10 +183,23 @@ else
     echo "🔋 Battery detected -> Applying DEEP POWER SAVING"
     _apply_profile "power-saver"
     _set_wifi_powersave "on"
-    _tune_igpu "400"
+    _tune_igpu "700"
+    _set_superwhisper_mic_ready "false"
     
-    if [ -f "/sys/devices/platform/legion/fan_fullspeed" ]; then
-        echo "0" | sudo -n tee "/sys/devices/platform/legion/fan_fullspeed" >/dev/null 2>&1 || true
+    if [ "${EUID}" -eq 0 ] || [ ! -x /usr/local/sbin/d3cold-power-tune ]; then
+        if [ -f "/sys/devices/platform/legion/fan_fullspeed" ]; then
+            echo "0" | sudo -n tee "/sys/devices/platform/legion/fan_fullspeed" >/dev/null 2>&1 || true
+        fi
+        if [ -f "/sys/devices/system/cpu/intel_pstate/no_turbo" ]; then
+            echo "1" | sudo -n tee "/sys/devices/system/cpu/intel_pstate/no_turbo" >/dev/null 2>&1 || true
+            echo "55" | sudo -n tee "/sys/devices/system/cpu/intel_pstate/max_perf_pct" >/dev/null 2>&1 || true
+        fi
+        for dev in /sys/bus/pci/devices/*; do
+            cls=$(cat "$dev/class" 2>/dev/null || true)
+            case "$cls" in
+                0x0200*|0x0108*) echo "auto" | sudo -n tee "$dev/power/control" >/dev/null 2>&1 || true ;;
+            esac
+        done
     fi
 
     # Trigger d3cold suspend so dGPU safely sleeps on battery

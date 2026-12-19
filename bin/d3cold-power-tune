@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# Root-level dynamic power tuner for AC vs Battery (no polling, no nvidia-smi).
+# Intended to be run at boot by systemd and on AC plug/unplug by udev.
+
+set -u
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+MODE="${1:-auto}"
+
+is_ac_online() {
+    local ps ptype bat bstat
+    for ps in /sys/class/power_supply/*; do
+        [ -d "$ps" ] || continue
+        ptype=$(cat "$ps/type" 2>/dev/null || true)
+        if [ "$ptype" = "Mains" ] || [ "$ptype" = "USB" ]; then
+            if [ "$(cat "$ps/online" 2>/dev/null || true)" = "1" ]; then
+                return 0
+            fi
+        fi
+    done
+    for bat in /sys/class/power_supply/BAT* /sys/class/power_supply/*battery*; do
+        [ -d "$bat" ] || continue
+        bstat=$(cat "$bat/status" 2>/dev/null || true)
+        if [ "$bstat" = "Charging" ] || [ "$bstat" = "Full" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+write_sysfs() {
+    local path="$1" val="$2"
+    [ -w "$path" ] && printf '%s\n' "$val" > "$path" 2>/dev/null || true
+}
+
+set_wifi_powersave() {
+    local state="$1" iface
+    command -v iw >/dev/null 2>&1 || return 0
+    for iface in $(iw dev 2>/dev/null | awk '$1=="Interface"{print $2}'); do
+        iw dev "$iface" set power_save "$state" 2>/dev/null || true
+    done
+}
+
+set_intel_igpu_max() {
+    local target="$1" node dir rp0 rpn clamped
+    for node in /sys/bus/pci/devices/*/drm/card*/gt_max_freq_mhz; do
+        [ -w "$node" ] || continue
+        dir="${node%/*}"
+        rp0=$(cat "$dir/gt_RP0_freq_mhz" 2>/dev/null || echo "")
+        rpn=$(cat "$dir/gt_RPn_freq_mhz" 2>/dev/null || echo "")
+        if [ "$target" = "max" ]; then
+            [ -n "$rp0" ] && write_sysfs "$node" "$rp0"
+        else
+            clamped="$target"
+            if [ -n "$rpn" ] && [ "$clamped" -lt "$rpn" ] 2>/dev/null; then
+                clamped="$rpn"
+            fi
+            if [ -n "$rp0" ] && [ "$clamped" -gt "$rp0" ] 2>/dev/null; then
+                clamped="$rp0"
+            fi
+            write_sysfs "$node" "$clamped"
+        fi
+    done
+}
+
+set_acpi_profile() {
+    local desired="$1" node="/sys/firmware/acpi/platform_profile" choices="/sys/firmware/acpi/platform_profile_choices" c
+    [ -w "$node" ] && [ -r "$choices" ] || return 0
+    c=$(cat "$choices" 2>/dev/null || true)
+    if [ "$desired" = "battery" ]; then
+        if echo "$c" | grep -qw "low-power"; then
+            write_sysfs "$node" "low-power"
+        elif echo "$c" | grep -qw "quiet"; then
+            write_sysfs "$node" "quiet"
+        fi
+    elif echo "$c" | grep -qw "balanced"; then
+        write_sysfs "$node" "balanced"
+    fi
+}
+
+case "$MODE" in
+    auto)
+        if is_ac_online; then MODE="ac"; else MODE="battery"; fi
+        ;;
+    battery|ac) ;;
+    *)
+        echo "Usage: $0 [auto|battery|ac]" >&2
+        exit 2
+        ;;
+esac
+
+# Always keep PCI runtime PM enabled so the dGPU stays in dynamic RTD3.
+for ctrl in /sys/bus/pci/devices/*/power/control; do
+    write_sysfs "$ctrl" "auto"
+done
+
+if [ "$MODE" = "battery" ]; then
+    set_acpi_profile "battery"
+    write_sysfs "/sys/devices/system/cpu/intel_pstate/no_turbo" "1"
+    write_sysfs "/sys/devices/system/cpu/intel_pstate/max_perf_pct" "55"
+    write_sysfs "/sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost" "0"
+    set_intel_igpu_max "700"
+    set_wifi_powersave "on"
+    write_sysfs "/sys/module/snd_hda_intel/parameters/power_save" "1"
+    write_sysfs "/sys/module/snd_hda_intel/parameters/power_save_controller" "Y"
+else
+    set_acpi_profile "ac"
+    write_sysfs "/sys/devices/system/cpu/intel_pstate/no_turbo" "0"
+    write_sysfs "/sys/devices/system/cpu/intel_pstate/max_perf_pct" "100"
+    write_sysfs "/sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost" "1"
+    set_intel_igpu_max "max"
+    set_wifi_powersave "off"
+    write_sysfs "/sys/module/snd_hda_intel/parameters/power_save" "10"
+fi

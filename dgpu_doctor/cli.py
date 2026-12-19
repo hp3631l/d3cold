@@ -12,6 +12,7 @@ from .pci import find_nvidia_dgpu
 from .remediate import (
     apply_live_power_control,
     are_system_rules_installed,
+    fix_battery_power_tuning,
     fix_btop,
     fix_compositor_env,
     fix_persistence_mode,
@@ -62,6 +63,10 @@ def cmd_fix(args: argparse.Namespace) -> int:
     for ok, msg in fix_compositor_env():
         icon = f"{G}✓{E}" if ok else f"{R}✗{E}"
         print(f"[{icon}] Compositor Config: {msg}")
+
+    for ok, msg in fix_battery_power_tuning(allow_sudo=getattr(args, "system", False)):
+        icon = f"{G}✓{E}" if ok else f"{R}✗{E}"
+        print(f"[{icon}] Power Tuning: {msg}")
 
     if are_system_rules_installed():
         print(f"[{G}✓{E}] System Rules: RTD3 udev & modprobe configurations are already active.")

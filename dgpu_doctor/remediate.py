@@ -83,53 +83,115 @@ def fix_persistence_mode() -> Tuple[bool, str]:
 
 
 def fix_compositor_env() -> List[Tuple[bool, str]]:
-    from .pci import find_dgpu_drm_card, find_igpu_drm_card
+    from .pci import find_igpu, find_igpu_drm_card
     results = []
-    igpu, dgpu = find_igpu_drm_card(), find_dgpu_drm_card()
-    intel_val = f"AQ_DRM_DEVICES={igpu}:{dgpu}" if dgpu else f"AQ_DRM_DEVICES={igpu}"
+    igpu_card = find_igpu_drm_card()
+    igpu_dev = find_igpu()
+    is_intel = igpu_dev is not None and igpu_dev.vendor_id == "0x8086"
+
+    env_vars = {
+        "AQ_DRM_DEVICES": igpu_card,
+        "__EGL_VENDOR_LIBRARY_FILENAMES": "/usr/share/glvnd/egl_vendor.d/50_mesa.json",
+    }
+    if is_intel:
+        if Path("/usr/share/vulkan/icd.d/intel_icd.json").exists():
+            env_vars["VK_DRIVER_FILES"] = "/usr/share/vulkan/icd.d/intel_icd.json"
+        env_vars["LIBVA_DRIVER_NAME"] = "iHD"
 
     # 1. ~/.config/environment.d/10-hyprland-gpu.conf
     env_file = Path.home() / ".config/environment.d/10-hyprland-gpu.conf"
     try:
         env_file.parent.mkdir(parents=True, exist_ok=True)
-        env_file.write_text(f"{intel_val}\n")
-        results.append((True, f"Updated {env_file} (AQ_DRM_DEVICES pinned to iGPU)"))
+        env_file.write_text("".join(f"{k}={v}\n" for k, v in env_vars.items()))
+        results.append((True, f"Updated {env_file} (pinned to iGPU {igpu_card} + Mesa EGL)"))
     except Exception as e:
         results.append((False, f"Failed to write {env_file}: {e}"))
 
-    # 2. Clean uwsm configs
+    # 2. ~/.config/uwsm/env.d/10-igpu (sourced by UWSM on every compositor launch)
+    uwsm_env_d = Path.home() / ".config/uwsm/env.d/10-igpu"
+    try:
+        uwsm_env_d.parent.mkdir(parents=True, exist_ok=True)
+        uwsm_env_d.write_text("".join(f"export {k}={v}\n" for k, v in env_vars.items()))
+        results.append((True, f"Updated {uwsm_env_d}"))
+    except Exception as e:
+        results.append((False, f"Failed to write {uwsm_env_d}: {e}"))
+
+    # 3. Clean legacy uwsm env files if present
     for name in ("env-hyprland", "env"):
         ufile = Path.home() / f".config/uwsm/{name}"
-        if ufile.parent.exists():
+        if ufile.exists():
             try:
                 prefixes = ("export AQ_DRM_DEVICES", "export __EGL_VENDOR_LIBRARY_FILENAMES", "export VK_DRIVER_FILES", "export LIBVA_DRIVER_NAME")
-                lines = [l for l in ufile.read_text().splitlines() if not any(l.startswith(p) for p in prefixes)] if ufile.exists() else []
-                lines.append(f"export {intel_val}")
-                ufile.write_text("\n".join(lines) + "\n")
-                results.append((True, f"Updated {ufile} (purged global driver locks)"))
+                lines = [l for l in ufile.read_text().splitlines() if not any(l.startswith(p) for p in prefixes)]
+                ufile.write_text(("\n".join(lines) + "\n") if lines else "")
+                results.append((True, f"Cleaned legacy overrides in {ufile}"))
             except Exception as e:
-                results.append((False, f"Failed to write {ufile}: {e}"))
+                results.append((False, f"Failed to clean {ufile}: {e}"))
 
-    # 3. Clean hyprland.lua
-    hlua = Path.home() / ".config/hypr/hyprland.lua"
-    if hlua.exists():
-        try:
-            txt = hlua.read_text()
-            mod = re.sub(r'hl\.env\("(__EGL_VENDOR_LIBRARY_FILENAMES|VK_DRIVER_FILES|LIBVA_DRIVER_NAME)",\s*"[^"]*"\)\n?', '', txt)
-            if mod != txt:
-                hlua.write_text(mod)
-                results.append((True, "Purged global driver locks from ~/.config/hypr/hyprland.lua"))
-                subprocess.run(["hyprctl", "reload"], check=False, capture_output=True)
-        except Exception as e:
-            results.append((False, f"Failed to clean hyprland.lua: {e}"))
-
-    # 4. Clean systemd user session
+    # 4. Update live systemd --user environment immediately
     try:
-        subprocess.run(["systemctl", "--user", "unset-environment", "VK_DRIVER_FILES", "__EGL_VENDOR_LIBRARY_FILENAMES", "LIBVA_DRIVER_NAME"], check=False, capture_output=True)
+        kv_args = [f"{k}={v}" for k, v in env_vars.items()]
+        subprocess.run(["systemctl", "--user", "set-environment", *kv_args], check=False, capture_output=True)
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=False, capture_output=True)
-        results.append((True, "Cleared session environment locks in systemd --user"))
+        results.append((True, "Updated live systemd --user GPU environment"))
     except Exception as e:
-        results.append((False, f"Failed to unset systemd environment: {e}"))
+        results.append((False, f"Failed to update systemd environment: {e}"))
+    return results
+
+
+def fix_battery_power_tuning(allow_sudo: bool = False) -> List[Tuple[bool, str]]:
+    """Apply non-GPU power-saving tunings (power-saver profile, PCI runtime PM, CPU turbo cap on battery)."""
+    results = []
+    # Check AC online
+    ac_online = False
+    for p in Path("/sys/class/power_supply").glob("*/online"):
+        try:
+            if p.read_text().strip() == "1":
+                ac_online = True
+                break
+        except OSError:
+            pass
+
+    if not ac_online:
+        try:
+            subprocess.run(["powerprofilesctl", "set", "power-saver"], check=False, capture_output=True)
+            results.append((True, "Set power-saver profile (on battery)"))
+        except Exception:
+            pass
+
+    sudo_ok = subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+    if not sudo_ok and not allow_sudo:
+        return results
+    sudo = ["sudo", "-n"] if sudo_ok else ["sudo"]
+
+    # PCI runtime PM for Ethernet (0x020000) and NVMe (0x010802)
+    for dev in sorted(Path("/sys/bus/pci/devices").iterdir()):
+        try:
+            cls = (dev / "class").read_text().strip()
+        except OSError:
+            continue
+        if cls.startswith(("0x0200", "0x0108")):
+            ctrl = dev / "power" / "control"
+            if ctrl.exists():
+                try:
+                    if ctrl.read_text().strip() != "auto":
+                        subprocess.run(sudo + ["tee", str(ctrl)], input="auto", text=True, check=True, capture_output=True)
+                        results.append((True, f"Set {dev.name} ({cls}) power/control=auto"))
+                except Exception:
+                    pass
+
+    # Cap CPU turbo on battery to prevent 4.6 GHz idle wakeup spikes
+    no_turbo = Path("/sys/devices/system/cpu/intel_pstate/no_turbo")
+    max_perf = Path("/sys/devices/system/cpu/intel_pstate/max_perf_pct")
+    if not ac_online and no_turbo.exists():
+        try:
+            subprocess.run(sudo + ["tee", str(no_turbo)], input="1", text=True, check=True, capture_output=True)
+            if max_perf.exists():
+                subprocess.run(sudo + ["tee", str(max_perf)], input="55", text=True, check=True, capture_output=True)
+            results.append((True, "Disabled Intel Turbo Boost and capped max_perf_pct=55 on battery"))
+        except Exception:
+            pass
+
     return results
 
 
